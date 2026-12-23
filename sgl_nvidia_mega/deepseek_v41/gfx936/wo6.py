@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """gfx936 M=6 WoA projection and WoB input quantization for target verify."""
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -101,6 +103,16 @@ def project(attn, x, pos, config):
     # Check every fallback condition before touching the MLA output in-place.
     w, ws = attn.wo_a.weight, attn.wo_a.weight_scale
     freq = attn.freqs_cis
+    canonical = d.is_prepacked_wo_a(w)
+    cache = getattr(attn, "_wo6_pack", None)
+    valid = (
+        cache is not None
+        and cache[0] == w.data_ptr()
+        and cache[1].device == w.device
+        and (cache[3] is None or cache[3] == w._version)
+    )
+    if canonical and not valid:
+        return None
     if (
         x.shape != (6, 64, 512)
         or not x.is_cuda
@@ -113,7 +125,7 @@ def project(attn, x, pos, config):
         or freq.ndim != 2
         or freq.shape[1] != 32
         or not freq.is_contiguous()
-        or w.shape != (8192, 4096)
+        or (not canonical and w.shape != (8192, 4096))
         or w.dtype != torch.int8
         or not w.is_contiguous()
         or ws.shape != (8192, 1)
@@ -130,13 +142,7 @@ def project(attn, x, pos, config):
         q, xs = d.quantize(x.view(6, 8, 4096))
     raw = torch.empty((6, 8, 1024), dtype=torch.int32, device=x.device)
     ops = d.backend()
-    cache = getattr(attn, "_wo6_pack", None)
-    if (
-        cache is not None
-        and cache[0] == w.data_ptr()
-        and cache[1].device == w.device
-        and (cache[3] is None or cache[3] == w._version)
-    ):
+    if valid:
         ops.gemm(q, cache[1], raw, cache[2])
     else:
         ops.gemm_out(q, w, raw, 8, 0, False, rank)
@@ -158,17 +164,28 @@ def prepare_weight(attn):
     from sglang.kernels.ops.gemm import dsv41_int8 as d
 
     w = attn.wo_a.weight
+    canonical = d.is_prepacked_wo_a(w)
     if (
         not w.is_cuda
-        or w.shape != (8192, 4096)
+        or (not canonical and w.shape != (8192, 4096))
         or w.dtype != torch.int8
         or not w.is_contiguous()
     ):
         return
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Prepare WoA weights before graph capture")
+    if os.getenv("SGLANG_MAGE_GFX936_WO6_SINGLE") == "1" and not canonical:
+        raise RuntimeError(
+            "WO6_SINGLE needs canonical WoA at load time; check cache/load format"
+        )
     old = getattr(attn, "_wo6_pack", None)
-    if old is not None and old[1].device == w.device:
+    if canonical:
+        packed = w  # Same storage as the parameter, including the reload path.
+    elif (
+        old is not None
+        and old[1].device == w.device
+        and old[1].data_ptr() != w.data_ptr()
+    ):
         packed = old[1]
         packed.as_strided((8, 4096, 1024), (4325376, 1024, 1)).copy_(
             w.view(8, 1024, 4096).transpose(1, 2)
