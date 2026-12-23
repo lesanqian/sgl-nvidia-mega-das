@@ -8,6 +8,28 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+# Only the opt-in DAS binding imports this module. The generic plugin does not
+# require a HIP build or the DSV4.1 projection backend.
+SGLANG_OPTIONAL_READS = {
+    "srt/environ.py": ("envs",),
+    "srt/layers/fused_rms_quant.py": (
+        "Int8QuantizedInput",
+        "opt_into_int8_operand",
+        "opt_into_int8_operand(quantized_only)",
+    ),
+    "kernels/ops/attention/deepseek_v4_rope.py": ("apply_rotary_emb_triton",),
+    "kernels/ops/gemm/dsv41_int8.py": (
+        "backend",
+        "quantize",
+        "is_prepacked_wo_a",
+        "prepack_wo_a_weight",
+        "gemm_out",
+        "scale_out",
+        "prepare",
+        "gemm",
+    ),
+}
+
 
 @triton.jit
 def _wo6_inverse_quant(X, F, P, Q, S):
@@ -96,14 +118,14 @@ def setup(attn, mode, rank):
 
 
 def project(attn, x, pos, config):
-    from sglang.kernels.ops.gemm import dsv41_int8 as d
     from sglang.kernels.ops.attention.deepseek_v4_rope import apply_rotary_emb_triton
+    from sglang.kernels.ops.gemm.dsv41_int8 import backend, is_prepacked_wo_a, quantize
     from sglang.srt.layers.fused_rms_quant import Int8QuantizedInput
 
     # Check every fallback condition before touching the MLA output in-place.
     w, ws = attn.wo_a.weight, attn.wo_a.weight_scale
     freq = attn.freqs_cis
-    canonical = d.is_prepacked_wo_a(w)
+    canonical = is_prepacked_wo_a(w)
     cache = getattr(attn, "_wo6_pack", None)
     valid = (
         cache is not None
@@ -139,9 +161,9 @@ def project(attn, x, pos, config):
         q, xs = inverse_quant(x, freq, pos)
     else:
         apply_rotary_emb_triton(x[:, :, -64:], freq, positions=pos, inverse=True)
-        q, xs = d.quantize(x.view(6, 8, 4096))
+        q, xs = quantize(x.view(6, 8, 4096))
     raw = torch.empty((6, 8, 1024), dtype=torch.int32, device=x.device)
-    ops = d.backend()
+    ops = backend()
     if valid:
         ops.gemm(q, cache[1], raw, cache[2])
     else:
@@ -161,10 +183,14 @@ _plans = {}
 @torch.no_grad()
 def prepare_weight(attn):
     """Frozen weights only. Run after each load, before graph capture, never per step."""
-    from sglang.kernels.ops.gemm import dsv41_int8 as d
+    from sglang.kernels.ops.gemm.dsv41_int8 import (
+        backend,
+        is_prepacked_wo_a,
+        prepack_wo_a_weight,
+    )
 
     w = attn.wo_a.weight
-    canonical = d.is_prepacked_wo_a(w)
+    canonical = is_prepacked_wo_a(w)
     if (
         not w.is_cuda
         or (not canonical and w.shape != (8192, 4096))
@@ -191,10 +217,10 @@ def prepare_weight(attn):
             w.view(8, 1024, 4096).transpose(1, 2)
         )
     else:
-        packed = d.prepack_wo_a_weight(w)
+        packed = prepack_wo_a_weight(w)
     if w.device not in _plans:
         # The native prepare call checks compatibility and zero workspace.
-        _plans[w.device] = d.backend().prepare(
+        _plans[w.device] = backend().prepare(
             packed, 6, 8, 1024, 4096, 8, 1024, 4325376, 4096, False, "9d22" + "00" * 14
         )
     version = None if w.is_inference() else w._version
