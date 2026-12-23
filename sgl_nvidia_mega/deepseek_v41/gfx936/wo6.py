@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""gfx936 M=6 WoA projection and WoB input quantization for target verify."""
+"""gfx936 M=6/12/24 WoA projection and WoB input quantization for target verify."""
 
 import os
 
@@ -68,18 +68,20 @@ def _wo6_scale_quant(R, XS, WS, Q, S):
 
 
 def inverse_quant(x, freq, pos, warps=8):
-    q = torch.empty((6, 8, 4096), dtype=torch.int8, device=x.device)
-    s = torch.empty((6, 8, 1), dtype=torch.float32, device=x.device)
-    _wo6_inverse_quant[(48,)](
+    m = x.shape[0]
+    q = torch.empty((m, 8, 4096), dtype=torch.int8, device=x.device)
+    s = torch.empty((m, 8, 1), dtype=torch.float32, device=x.device)
+    _wo6_inverse_quant[(m * 8,)](
         x, torch.view_as_real(freq), pos, q, s, num_warps=warps, num_stages=1
     )
     return q, s
 
 
 def scale_quant(raw, xs, ws, warps=16):
-    q = torch.empty((6, 8192), dtype=torch.int8, device=raw.device)
-    s = torch.empty((6, 1), dtype=torch.float32, device=raw.device)
-    _wo6_scale_quant[(6,)](raw, xs, ws, q, s, num_warps=warps, num_stages=1)
+    m = raw.shape[0]
+    q = torch.empty((m, 8192), dtype=torch.int8, device=raw.device)
+    s = torch.empty((m, 1), dtype=torch.float32, device=raw.device)
+    _wo6_scale_quant[(m,)](raw, xs, ws, q, s, num_warps=warps, num_stages=1)
     return q, s
 
 
@@ -135,12 +137,15 @@ def project(attn, x, pos, config):
     )
     if canonical and not valid:
         return None
+    m = x.shape[0]
     if (
-        x.shape != (6, 64, 512)
+        m not in (6, 12, 24)
+        or (m != 6 and (not valid or m not in cache[2]))
+        or x.shape != (m, 64, 512)
         or not x.is_cuda
         or x.dtype != torch.bfloat16
         or not x.is_contiguous()
-        or pos.shape != (6,)
+        or pos.shape != (m,)
         or not pos.is_contiguous()
         or pos.dtype not in (torch.int32, torch.int64)
         or freq.dtype != torch.complex64
@@ -161,11 +166,11 @@ def project(attn, x, pos, config):
         q, xs = inverse_quant(x, freq, pos)
     else:
         apply_rotary_emb_triton(x[:, :, -64:], freq, positions=pos, inverse=True)
-        q, xs = quantize(x.view(6, 8, 4096))
-    raw = torch.empty((6, 8, 1024), dtype=torch.int32, device=x.device)
+        q, xs = quantize(x.view(m, 8, 4096))
+    raw = torch.empty((m, 8, 1024), dtype=torch.int32, device=x.device)
     ops = backend()
     if valid:
-        ops.gemm(q, cache[1], raw, cache[2])
+        ops.gemm(q, cache[1], raw, cache[2][m])
     else:
         ops.gemm_out(q, w, raw, 8, 0, False, rank)
     if b:
@@ -176,7 +181,9 @@ def project(attn, x, pos, config):
     return out
 
 
-# One native descriptor per device. Its geometry is constant across all 40 layers.
+# Zero-workspace plans shared across layers, never across M or devices.
+# Measured on 80-CU gfx936 with the 4325376 group stride.
+_ALGOS = {6: "9d22", 12: "9d22", 24: "9d22"}
 _plans = {}
 
 
@@ -218,10 +225,17 @@ def prepare_weight(attn):
         )
     else:
         packed = prepack_wo_a_weight(w)
-    if w.device not in _plans:
-        # The native prepare call checks compatibility and zero workspace.
-        _plans[w.device] = backend().prepare(
-            packed, 6, 8, 1024, 4096, 8, 1024, 4325376, 4096, False, "9d22" + "00" * 14
-        )
+    plans = {}
+    multi = os.getenv("SGLANG_MAGE_GFX936_VERIFY_MULTI") == "1"
+    for m, algo in _ALGOS.items():
+        if m != 6 and not multi:
+            continue
+        key = (w.device, m, algo)
+        if key not in _plans:
+            _plans[key] = backend().prepare(
+                packed, m, 8, 1024, 4096, 8, 1024, 4325376, 4096, False,
+                algo + "00" * 14,
+            )
+        plans[m] = _plans[key]
     version = None if w.is_inference() else w._version
-    attn._wo6_pack = (w.data_ptr(), packed, _plans[w.device], version)
+    attn._wo6_pack = (w.data_ptr(), packed, plans, version)

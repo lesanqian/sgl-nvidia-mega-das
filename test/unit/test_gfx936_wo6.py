@@ -84,19 +84,21 @@ def test_eligibility(runtime):
 def test_canonical_alias_and_invalidation(runtime, monkeypatch):
     wo, attn, torch, gemm = runtime
     monkeypatch.setenv("SGLANG_MAGE_GFX936_WO6_SINGLE", "1")
+    monkeypatch.setenv("SGLANG_MAGE_GFX936_VERIFY_MULTI", "1")
     w = attn.wo_a.weight
     wo.prepare_weight(attn)
     assert attn._wo6_pack[1] is w
     gemm.prepack_wo_a_weight.assert_not_called()
-    gemm.backend().prepare.assert_called_once_with(
+    gemm.backend().prepare.assert_any_call(
         w, 6, 8, 1024, 4096, 8, 1024, 4325376, 4096, False, "9d22" + "00" * 14
     )
-    assert wo.project(attn, NS(shape=(12, 64, 512)), None, (True, True, 27)) is None
+    assert wo.project(attn, NS(shape=(18, 64, 512)), None, (True, True, 27)) is None
     w._version += 1
     assert wo.project(attn, None, None, (True, True, 27)) is None
     wo.prepare_weight(attn)
     assert attn._wo6_pack[3] == 2
-    gemm.backend().prepare.assert_called_once()
+    assert gemm.backend().prepare.call_count == 3
+    assert set(attn._wo6_pack[2]) == {6, 12, 24}
     torch.cuda.is_current_stream_capturing.return_value = True
     with pytest.raises(RuntimeError, match="capture"):
         wo.prepare_weight(attn)
@@ -104,3 +106,12 @@ def test_canonical_alias_and_invalidation(runtime, monkeypatch):
     gemm.is_prepacked_wo_a.return_value = False
     with pytest.raises(RuntimeError, match="canonical"):
         wo.prepare_weight(attn)
+
+
+def test_multi_is_opt_in(runtime, monkeypatch):
+    wo, attn, _, gemm = runtime
+    monkeypatch.delenv("SGLANG_MAGE_GFX936_VERIFY_MULTI", raising=False)
+    wo.prepare_weight(attn)
+    assert set(attn._wo6_pack[2]) == {6}
+    assert wo.project(attn, NS(shape=(12, 64, 512)), None, (True, True, 27)) is None
+    gemm.backend().prepare.assert_called_once()
