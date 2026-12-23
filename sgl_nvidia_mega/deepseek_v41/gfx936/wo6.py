@@ -130,10 +130,55 @@ def project(attn, x, pos, config):
         q, xs = d.quantize(x.view(6, 8, 4096))
     raw = torch.empty((6, 8, 1024), dtype=torch.int32, device=x.device)
     ops = d.backend()
-    ops.gemm_out(q, w, raw, 8, 0, False, rank)
+    cache = getattr(attn, "_wo6_pack", None)
+    if (
+        cache is not None
+        and cache[0] == w.data_ptr()
+        and cache[1].device == w.device
+        and (cache[3] is None or cache[3] == w._version)
+    ):
+        ops.gemm(q, cache[1], raw, cache[2])
+    else:
+        ops.gemm_out(q, w, raw, 8, 0, False, rank)
     if b:
         qb, sb = scale_quant(raw, xs, ws)
         return Int8QuantizedInput(qb, sb, x.dtype)
     out = torch.empty_like(raw, dtype=x.dtype)
     ops.scale_out(raw, xs, ws, out, 8, False)
     return out
+
+
+# One native descriptor per device. Its geometry is constant across all 40 layers.
+_plans = {}
+
+
+@torch.no_grad()
+def prepare_weight(attn):
+    """Frozen weights only. Run after each load, before graph capture, never per step."""
+    from sglang.kernels.ops.gemm import dsv41_int8 as d
+
+    w = attn.wo_a.weight
+    if (
+        not w.is_cuda
+        or w.shape != (8192, 4096)
+        or w.dtype != torch.int8
+        or not w.is_contiguous()
+    ):
+        return
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Prepare WoA weights before graph capture")
+    old = getattr(attn, "_wo6_pack", None)
+    if old is not None and old[1].device == w.device:
+        packed = old[1]
+        packed.as_strided((8, 4096, 1024), (4325376, 1024, 1)).copy_(
+            w.view(8, 1024, 4096).transpose(1, 2)
+        )
+    else:
+        packed = d.prepack_wo_a_weight(w)
+    if w.device not in _plans:
+        # The native prepare call checks compatibility and zero workspace.
+        _plans[w.device] = d.backend().prepare(
+            packed, 6, 8, 1024, 4096, 8, 1024, 4325376, 4096, False, "9d22" + "00" * 14
+        )
+    version = None if w.is_inference() else w._version
+    attn._wo6_pack = (w.data_ptr(), packed, _plans[w.device], version)
