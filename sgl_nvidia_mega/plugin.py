@@ -70,8 +70,56 @@ SGLANG_READS = {
 }
 
 
+SGLANG_OPTIONAL_READS = {
+    "srt/kernel_plugins/hcu_gate.py": (
+        "static_mega_gate",
+        "static_mega_gate(op)",
+        "logical_mega_gate",
+        "logical_mega_gate(op)",
+        "prepare_logical_gate",
+    ),
+}
+
+GFX936_GATE_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GFX936_GATE"
+
+
 def register() -> None:
     """SGLang's plugin loader calls this in every process, before any model is built."""
+    if os.environ.get(GFX936_GATE_ENV) == "1":
+        # Gate-only mode does not load CUDA serving hooks or claim a whole-step ISA.
+        from importlib import import_module
+        from importlib.util import find_spec
+
+        from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+        from sgl_nvidia_mega.deepseek_v41.gfx936.mega_gate import (
+            around_logical_gate,
+            around_static_gate,
+        )
+
+        binding = "sglang.srt.kernel_plugins.hcu_gate"
+        if find_spec("sglang.srt.kernel_plugins") is None or find_spec(binding) is None:
+            logger.warning("gfx936 gate disabled: missing DAS gate bindings")
+            return
+        hcu_gate = import_module(binding)
+        if os.environ.get("SGLANG_MAGE_GFX936_PACKED6") == "1" and hasattr(
+            hcu_gate, "prepare_logical_gate"
+        ):
+            from sgl_nvidia_mega.deepseek_v41.gfx936.mega_gate import prepare_packed6
+
+            HookRegistry.register(
+                f"{binding}.prepare_logical_gate", prepare_packed6, HookType.AROUND
+            )
+
+        for name, hook in (
+            ("static_mega_gate", around_static_gate),
+            ("logical_mega_gate", around_logical_gate),
+        ):
+            if not callable(getattr(hcu_gate, name, None)):
+                logger.warning("gfx936 gate: missing optional DAS binding %s", name)
+                continue
+            HookRegistry.register(f"{binding}.{name}", hook, HookType.AROUND)
+        return
     try:
         import sglang.kernels.plugin_kernels.nvidia.spec as megakernels
     except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389

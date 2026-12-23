@@ -5,7 +5,7 @@ This repository is a fork of
 upstream `NOTICE` carries the components the megakernels build on (SGLang,
 TensorRT-LLM, FlashInfer, DeepGEMM, vLLM, CUTLASS, FlashAttention, fmt, spdlog).
 
-The HCU port adds no new third-party code. It copies the following dual-licensed
+The gfx938 port adds no new third-party code. It copies the following dual-licensed
 files into the new `gfx938` packages, and each keeps its original notice and SPDX
 license expression in place:
 
@@ -19,3 +19,12 @@ The files above are unchanged from upstream (the `gfx938` copies differ only whe
 their headers say so). The licenses are compatible with Apache-2.0 for the purpose
 of this distribution; the compliance checklist still asks legal to confirm the dual
 licenses of `q_norm_gemm.py`, `swiglu_ll.py` and `wo_b_publish.py` before release.
+
+### LightOp (gfx936 static gate)
+
+`sgl_nvidia_mega/deepseek_v41/gfx936/mega_gate.cu` adapts the MMAC tile,
+reduction and routing semantics of LightOp `b20918931e8f201b39e8577030f5cae3777d2214`,
+`csrc/kernels/moe_gate/bf16_mega_gate_hcu.cu`, `csrc/include/hcu_mmac.h` and
+`csrc/include/moe_gate_utils.cuh`. Copyright (c) 2026 Hygon Information Technology
+Co., Ltd. Apache-2.0. Changes include a separate Top-6 launch and a fixed-size
+packed-key selection loop. See [the port notes](docs/gfx936-mega-gate.md).
