@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: Apache-2.0
+"""gfx936 M=6 WoA projection and WoB input quantization for target verify."""
+
+import torch
+import triton
+import triton.language as tl
+from triton.language.extra import libdevice
+
+
+@triton.jit
+def _wo6_inverse_quant(X, F, P, Q, S):
+    row = tl.program_id(0)
+    pos = tl.load(P + row // 8)
+    j = tl.arange(0, 2048)
+    offset = row * 4096 + 2 * j
+    a = tl.load(X + offset).to(tl.float32)
+    b = tl.load(X + offset + 1).to(tl.float32)
+    f = pos * 64 + 2 * (j % 32)
+    c = tl.load(F + f)
+    s = tl.load(F + f + 1)
+    rope = (j % 256) >= 224
+    u = tl.where(rope, a * c + b * s, a).to(tl.bfloat16).to(tl.float32)
+    v = tl.where(rope, b * c - a * s, b).to(tl.bfloat16).to(tl.float32)
+    peak = tl.maximum(tl.max(tl.maximum(tl.abs(u), tl.abs(v)), 0), 1e-10)
+    inv = tl.div_rn(tl.full((), 127.0, tl.float32), peak)
+    tl.store(Q + offset, libdevice.round(u * inv).to(tl.int8))
+    tl.store(Q + offset + 1, libdevice.round(v * inv).to(tl.int8))
+    tl.store(S + row, tl.div_rn(peak, tl.full((), 127.0, tl.float32)))
+
+
+@triton.jit
+def _wo6_scale_quant(R, XS, WS, Q, S):
+    row = tl.program_id(0)
+    j = tl.arange(0, 8192)
+    offset = row * 8192 + j
+    a = tl.load(R + offset).to(tl.float32)
+    xs = tl.load(XS + row * 8 + j // 1024)
+    ws = tl.load(WS + j)
+    # Preserve the BF16 rounding point, but don't materialize an 8192-wide tensor.
+    y = ((a * xs) * ws).to(tl.bfloat16).to(tl.float32)
+    peak = tl.maximum(tl.max(tl.abs(y), 0), 1e-10)
+    tl.store(Q + offset, libdevice.nearbyint(y * (127 / peak)).to(tl.int8))
+    tl.store(S + row, peak / 127)
+
+
+def inverse_quant(x, freq, pos, warps=8):
+    q = torch.empty((6, 8, 4096), dtype=torch.int8, device=x.device)
+    s = torch.empty((6, 8, 1), dtype=torch.float32, device=x.device)
+    _wo6_inverse_quant[(48,)](
+        x, torch.view_as_real(freq), pos, q, s, num_warps=warps, num_stages=1
+    )
+    return q, s
+
+
+def scale_quant(raw, xs, ws, warps=16):
+    q = torch.empty((6, 8192), dtype=torch.int8, device=raw.device)
+    s = torch.empty((6, 1), dtype=torch.float32, device=raw.device)
+    _wo6_scale_quant[(6,)](raw, xs, ws, q, s, num_warps=warps, num_stages=1)
+    return q, s
+
+
+def setup(attn, mode, rank):
+    """Admit only gfx936's validated unsharded WoA layout. Never tune on capture."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.fused_rms_quant import opt_into_int8_operand
+
+    if mode not in ("gemm", "A", "B", "AB") or not 0 <= rank < 64:
+        raise ValueError(
+            "Expected gemm/A/B/AB and a validated hipBLASLt heuristic rank"
+        )
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if (
+        props.gcnArchName.split(":")[0] != "gfx936"
+        or props.multi_processor_count != 80
+        or not attn.is_dsv41
+        or not attn.wo_a_int8
+        or attn.wo_a_fp8
+        or attn.attn_tp_size != 1
+        or attn.n_local_groups != 8
+        or attn.n_local_heads != 64
+        or attn.head_dim != 512
+        or attn.qk_rope_head_dim != 64
+        or attn.o_lora_rank != 1024
+        or envs.SGLANG_DSV41_INT8_SERVICE_OPT.get()
+        or attn.fuse_int8_small_ops
+    ):
+        return None
+    b = (
+        "B" in mode
+        and attn.wo_b.input_is_parallel
+        and opt_into_int8_operand(attn.wo_b, quantized_only=True)
+    )
+    return ("A" in mode, b, rank)
+
+
+def project(attn, x, pos, config):
+    from sglang.kernels.ops.gemm import dsv41_int8 as d
+    from sglang.kernels.ops.attention.deepseek_v4_rope import apply_rotary_emb_triton
+    from sglang.srt.layers.fused_rms_quant import Int8QuantizedInput
+
+    # Check every fallback condition before touching the MLA output in-place.
+    w, ws = attn.wo_a.weight, attn.wo_a.weight_scale
+    freq = attn.freqs_cis
+    if (
+        x.shape != (6, 64, 512)
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or pos.shape != (6,)
+        or not pos.is_contiguous()
+        or pos.dtype not in (torch.int32, torch.int64)
+        or freq.dtype != torch.complex64
+        or freq.ndim != 2
+        or freq.shape[1] != 32
+        or not freq.is_contiguous()
+        or w.shape != (8192, 4096)
+        or w.dtype != torch.int8
+        or not w.is_contiguous()
+        or ws.shape != (8192, 1)
+        or ws.dtype != torch.float32
+        or not ws.is_contiguous()
+        or any(t.device != x.device for t in (pos, freq, w, ws))
+    ):
+        return None
+    a, b, rank = config
+    if a:
+        q, xs = inverse_quant(x, freq, pos)
+    else:
+        apply_rotary_emb_triton(x[:, :, -64:], freq, positions=pos, inverse=True)
+        q, xs = d.quantize(x.view(6, 8, 4096))
+    raw = torch.empty((6, 8, 1024), dtype=torch.int32, device=x.device)
+    ops = d.backend()
+    ops.gemm_out(q, w, raw, 8, 0, False, rank)
+    if b:
+        qb, sb = scale_quant(raw, xs, ws)
+        return Int8QuantizedInput(qb, sb, x.dtype)
+    out = torch.empty_like(raw, dtype=x.dtype)
+    ops.scale_out(raw, xs, ws, out, 8, False)
+    return out
