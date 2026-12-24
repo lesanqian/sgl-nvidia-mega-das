@@ -11,6 +11,16 @@
 |单份权重|另加 `SGLANG_MAGE_GFX936_WO6_SINGLE=1`。加载期间允许临时分片，最终参数与缓存共用存储，40 层只多约 35 MiB padding，不再保留第二份约 1.28 GiB 的打包权重。仅用于冻结权重，关闭权重缓存；重载后重新准备并捕图。|
 |Shared6|`SGLANG_MAGE_GFX936_SHARED6=1`，连续 BF16 `[6,4608]`、limit=10、非 SP 且下投影可消费预量化输入。仅融合 clamp、SiLU 乘法及动态量化。|
 
+## F19 多 M 扩展
+
+改用 DAS `test/manual/dsv4/gfx936_f19.sh`，在单份预排布权重基础上启用
+`SGLANG_MAGE_GFX936_VERIFY_MULTI=1`、`SGLANG_HCU_DSV41_NATIVE_MODE=serial`。
+DSPARK block 5 的每卡 BS=1/2/4/8/16 分别对应 Verify M=6/12/24/48/96。
+Wo6 与 Shared6 共用这五档，WoA 前三档使用 `9d22`，后两档使用 `7922`。
+算法复测见 DAS `test/manual/dsv4/tune_gfx936_wo6.py`。仅在对称的 Verify 图中
+切换 Native；非哈希目标层由 `gfx936_gate_scores` 和 `gfx936_top6_native_stage`
+产生路由与 IPC 数据，再由 Humming 消费。不是把整个 MoE 融成一个 kernel。
+
 ## 实验来源与复核
 
 以下是分支提取前的实验记录，不是整理后提交的复跑成绩。8×BW151 gfx936、80 CU，

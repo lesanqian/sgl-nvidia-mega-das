@@ -14,7 +14,7 @@ DeepSeek MoE → TopK.forward_hcu_mega_gate（保留 DAS 路由与 mask 校验�
 ```
 
 仅限 gfx936 / 80 CU、连续同设备 BF16 `X[M,5120]` 与 `W[384,5120]`（16 B 对齐）、
-FP32 `bias[384]`（32 B 对齐）、BOOL `mask[M]`、Top-6，M 为 6 到 48 的 6 的倍数。
+FP32 `bias[384]`（32 B 对齐）、BOOL `mask[M]`、Top-6，M 为 6 到 48 的 6 的倍数，或 96。
 DAS 的 DeepEP、DeepGEMM、LightOp 及路由检查不变。动态 EPLB、Hash 和共享专家不在范围内。
 
 - **无专家重映射**：仅当 `expert_location_dispatch_info is None` 且未启用 remapping。
@@ -44,7 +44,7 @@ weights, ids, logits = static_mega_gate(x, w, b, 6, True, 1.5, True, mask, physi
 调用者保证 `physical` 是合法置换；直接 API 只检查张量元信息，不做 D2H 校验。返回顺序是
 DAS 的 FP32 权重、INT64 物理 ID、FP32 logits，**不同于** LightOp 公开 API 的 ID 在前。
 首次调用在输入设备上 JIT 并缓存两个函数，须在 graph capture 之前进行。每次调用分配独立
-`scores`，最大 `48*384*4 = 73728` 字节；两次启动使用同一条 PyTorch 当前流，无全局计数器。
+`scores`，最大 `96*384*4 = 147456` 字节；两次启动使用同一条 PyTorch 当前流，无全局计数器。
 
 ### DAS 启用方式
 
@@ -79,7 +79,7 @@ export SGLANG_NVIDIA_MEGAKERNEL_GFX936_GATE=1
 | --- | --- | --- | --- |
 | 6、12 | 4 × 16 | 256 | M/2 个 wave64 |
 | 18、24 | 8 × 16 | 256 | 同上 |
-| 30、36、42、48 | 16 × 16 | 256 | 同上 |
+| 30、36、42、48、96 | 16 × 16 | 256 | 同上 |
 
 LightOp 后四档用 512 线程，后四个 wave 不做 GEMM，参与最后完成 CTA 的 Top-K。本版拆成两次
 启动，生产者只保留四个 wave。代价是第二次启动和中间分数读写，Top-6 网格也很小。
