@@ -34,7 +34,7 @@ def _use_top6_w64(m: int, packed: bool) -> bool:
 
 
 def _tile_m(m: int) -> int:
-    if m == 96:
+    if m in (96, 192):
         return 16
     if not 6 <= m <= 48 or m % 6:
         return 0

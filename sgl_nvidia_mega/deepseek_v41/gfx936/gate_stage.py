@@ -51,12 +51,16 @@ def _load(device):
     )
 
 
-def stage(plan, x, weight, bias, topk, renormalize, scale, apply, mask, physical):
+def stage(
+    plan, x, weight, bias, topk, renormalize, scale, apply, mask, physical,
+    *, shared_out=None,
+):
     """Publish one target layer. No host readback of the dynamic IPC epoch.
 
     The caller must prepare the split plan before this call and enqueue exactly
     one dispatch_compute_combine on the same stream before reusing its arena.
-    Unsupported layouts fail before publishing any token.
+    Unsupported layouts fail before publishing any token. An empty shared_out
+    list requests an additional graph-stable (INT8 input, FP32 scale) pair.
     """
     from humming.ops.hip_megamoe import MoESpec
 
@@ -81,6 +85,13 @@ def stage(plan, x, weight, bias, topk, renormalize, scale, apply, mask, physical
     ptr, i = jit.pointer, ctypes.c_int
     base = ctypes.c_void_p(ar.local_base)
     stream = torch.cuda.current_stream().cuda_stream
+    q = sx = None
+    if shared_out is not None:
+        if not isinstance(shared_out, list) or shared_out:
+            raise ValueError("Expected empty shared operand list")
+        q = x.new_empty(x.shape, dtype=torch.int8)
+        sx = logits.new_empty((m, 1))
+        shared_out.extend((q, sx))
     bm = _tile_m(m)
     jit.launch(
         produce,
@@ -105,6 +116,8 @@ def stage(plan, x, weight, bias, topk, renormalize, scale, apply, mask, physical
             base,
             ptr(ar.d_local_weights),
             ctypes.c_int64(ar.slot_stride),
+            jit.null_or_pointer(q),
+            jit.null_or_pointer(sx),
         ],
         stream,
     )
