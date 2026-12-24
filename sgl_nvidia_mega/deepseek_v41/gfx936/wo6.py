@@ -107,15 +107,28 @@ def setup(attn, mode, rank):
         or attn.head_dim != 512
         or attn.qk_rope_head_dim != 64
         or attn.o_lora_rank != 1024
-        or envs.SGLANG_DSV41_INT8_SERVICE_OPT.get()
-        or attn.fuse_int8_small_ops
+        # Service owns the fallback. Only the complete, canonical AB path
+        # may replace it; never silently allocate a second packed weight.
+        or (
+            (envs.SGLANG_DSV41_INT8_SERVICE_OPT.get() or attn.fuse_int8_small_ops)
+            and (
+                mode != "AB"
+                or os.getenv("SGLANG_MAGE_GFX936_WO6_PACK") != "1"
+                or os.getenv("SGLANG_MAGE_GFX936_WO6_SINGLE") != "1"
+            )
+        )
     ):
         return None
     b = (
         "B" in mode
         and attn.wo_b.input_is_parallel
-        and opt_into_int8_operand(attn.wo_b, quantized_only=True)
+        and (
+            getattr(attn, "fuse_wo_b_int8", False)
+            or opt_into_int8_operand(attn.wo_b, quantized_only=True)
+        )
     )
+    if envs.SGLANG_DSV41_INT8_SERVICE_OPT.get() and not b:
+        return None
     return ("A" in mode, b, rank)
 
 
@@ -235,6 +248,11 @@ def prepare_weight(attn):
             _plans[key] = backend().prepare(
                 packed, m, 8, 1024, 4096, 8, 1024, 4325376, 4096, False,
                 algo + "00" * 14,
+            )
+            print(
+                f"MAGE_WO6_PLAN device={w.device} m={m} pitch=4096 "
+                f"stride=4325376 algo={algo} alias={packed is w}",
+                flush=True,
             )
         plans[m] = _plans[key]
     version = None if w.is_inference() else w._version

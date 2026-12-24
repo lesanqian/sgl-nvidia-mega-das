@@ -119,3 +119,19 @@ def test_multi_is_opt_in(runtime, monkeypatch):
     assert set(attn._wo6_pack[2]) == {6}
     assert wo.project(attn, NS(shape=(12, 64, 512)), None, (True, True, 27)) is None
     gemm.backend().prepare.assert_called_once()
+
+
+def test_service_requires_single_ab(runtime, monkeypatch):
+    wo, attn, _, _ = runtime
+    env = sys.modules["sglang.srt.environ"].envs
+    env.SGLANG_DSV41_INT8_SERVICE_OPT.get.return_value = True
+    attn.fuse_int8_small_ops = True
+    attn.fuse_wo_b_int8 = True
+    monkeypatch.setenv("SGLANG_MAGE_GFX936_WO6_PACK", "1")
+    monkeypatch.setenv("SGLANG_MAGE_GFX936_WO6_SINGLE", "0")
+    assert wo.setup(attn, "AB", 27) is None
+    monkeypatch.setenv("SGLANG_MAGE_GFX936_WO6_SINGLE", "1")
+    assert wo.setup(attn, "AB", 27) == (True, True, 27)
+    assert wo.setup(attn, "A", 27) is None
+    attn.wo_b.input_is_parallel = False
+    assert wo.setup(attn, "AB", 27) is None
