@@ -11,7 +11,7 @@ import torch
 
 from sgl_nvidia_mega.deepseek_v41.gfx936.mega_gate import static_mega_gate
 
-ROWS = range(6, 49, 6)
+ROWS = (*range(6, 49, 6), 96)
 
 
 def _target():

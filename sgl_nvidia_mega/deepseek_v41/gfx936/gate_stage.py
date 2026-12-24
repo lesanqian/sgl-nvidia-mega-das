@@ -67,7 +67,7 @@ def stage(plan, x, weight, bias, topk, renormalize, scale, apply, mask, physical
         or x.device != plan.device
         or x.device.index != torch.cuda.current_device()
         or plan.spec != MoESpec(8, 384, 6, 5120, 2304, 192)
-        or m not in (6, 12, 24)
+        or m not in (6, 12, 24, 48, 96)
     ):
         raise ValueError("Unsupported native stage")
     reason = _unsupported(x, weight, bias, topk, scale, mask, physical)

@@ -97,8 +97,12 @@ def test_canonical_alias_and_invalidation(runtime, monkeypatch):
     assert wo.project(attn, None, None, (True, True, 27)) is None
     wo.prepare_weight(attn)
     assert attn._wo6_pack[3] == 2
-    assert gemm.backend().prepare.call_count == 3
-    assert set(attn._wo6_pack[2]) == {6, 12, 24}
+    assert gemm.backend().prepare.call_count == 5
+    assert set(attn._wo6_pack[2]) == {6, 12, 24, 48, 96}
+    for m in (48, 96):
+        gemm.backend().prepare.assert_any_call(
+            w, m, 8, 1024, 4096, 8, 1024, 4325376, 4096, False, "7922" + "00" * 14
+        )
     torch.cuda.is_current_stream_capturing.return_value = True
     with pytest.raises(RuntimeError, match="capture"):
         wo.prepare_weight(attn)

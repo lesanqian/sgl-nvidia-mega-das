@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""gfx936 M=6/12/24 WoA projection and WoB input quantization for target verify."""
+"""gfx936 M=6/12/24/48/96 WoA projection and WoB input quantization for target verify."""
 
 import os
 
@@ -139,7 +139,7 @@ def project(attn, x, pos, config):
         return None
     m = x.shape[0]
     if (
-        m not in (6, 12, 24)
+        m not in _ALGOS
         or (m != 6 and (not valid or m not in cache[2]))
         or x.shape != (m, 64, 512)
         or not x.is_cuda
@@ -183,7 +183,7 @@ def project(attn, x, pos, config):
 
 # Zero-workspace plans shared across layers, never across M or devices.
 # Measured on 80-CU gfx936 with the 4325376 group stride.
-_ALGOS = {6: "9d22", 12: "9d22", 24: "9d22"}
+_ALGOS = {6: "9d22", 12: "9d22", 24: "9d22", 48: "7922", 96: "7922"}
 _plans = {}
 
 
