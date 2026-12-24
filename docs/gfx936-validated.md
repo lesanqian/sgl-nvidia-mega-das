@@ -21,6 +21,16 @@ Wo6 与 Shared6 共用这五档，WoA 前三档使用 `9d22`，后两档使用 `
 切换 Native；非哈希目标层由 `gfx936_gate_scores` 和 `gfx936_top6_native_stage`
 产生路由与 IPC 数据，再由 Humming 消费。不是把整个 MoE 融成一个 kernel。
 
+## 与 R16 INT8 Service 共存
+
+在基线和 F19 两组均保留 `SGLANG_DSV41_INT8_SERVICE_OPT=1`。仅目标 Verify
+在 AB、PACK=1、SINGLE=1 且 WoB 支持量化输入时优先走 Wo6；否则使用 Service。
+Wo6 的输入 pitch 是 4096，Service 根据 M 选择，二者只共享 stride=4325376 的
+权重，不共享激活缓冲或 GEMM 描述符。`MAGE_WO6_PLAN` 的 `alias=True` 表示
+计划直接引用已加载的参数。配套 DAS `check_gfx936_plans.py` 检查八卡计划。
+Draft、LM Head 和 Markov Head 不应关掉 Service。R16 全 32 档捕图还需开启
+`SGLANG_HCU_DSV41_NATIVE_R16_GRAPHS=1`，非特化档位只用原生 Native。
+
 ## 实验来源与复核
 
 以下是分支提取前的实验记录，不是整理后提交的复跑成绩。8×BW151 gfx936、80 CU，
